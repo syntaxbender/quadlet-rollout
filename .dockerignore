@@ -1,0 +1,6 @@
+*
+!src/
+!src/**
+!requirements-webhook.txt
+!packaging/
+!packaging/Containerfile

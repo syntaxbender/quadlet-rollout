@@ -1,0 +1,280 @@
+import http.client
+import re
+import secrets
+import shutil
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from .commands import run
+from .git import SHA, Repository
+from .models import DeployError, DeployState
+from .state import atomic_write, save
+
+DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+DOMAIN = re.compile(rf"(?:{DNS_LABEL}\.)+{DNS_LABEL}")
+CERT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+CONF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.conf")
+KEYS = {"CERT_NAME", "CERT_EMAIL", "DOMAINS"}
+
+
+@dataclass(frozen=True)
+class Certificate:
+    name: str
+    email: str
+    domains: frozenset[str]
+
+
+def certificate_definitions(files: dict[PurePosixPath, bytes]) -> dict[str, Certificate]:
+    bundles = {}
+    for path, data in sorted(files.items()):
+        if path.parts[0] != "cert-bundles" or path.suffix != ".env":
+            continue
+        fields = {}
+        for line in data.decode().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or key not in KEYS or key in fields:
+                raise DeployError("invalid_certificate_definition", f"Invalid or repeated field in {path}")
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                value = value[1:-1]
+            fields[key] = value
+        name, email = fields.get("CERT_NAME", ""), fields.get("CERT_EMAIL", "")
+        domains = frozenset(fields.get("DOMAINS", "").lower().replace(",", " ").split())
+        if not CERT_NAME.fullmatch(name) or not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+            raise DeployError(
+                "invalid_certificate_definition", f"Invalid certificate name or email in {path}"
+            )
+        if not domains or any(len(d) > 253 or not DOMAIN.fullmatch(d) for d in domains):
+            raise DeployError("invalid_certificate_domains", f"Invalid domain list in {path}")
+        if name in bundles:
+            raise DeployError("duplicate_certificate", f"Repeated certificate name {name}")
+        bundles[name] = Certificate(name, email, domains)
+    return bundles
+
+
+def site_files(files: dict[PurePosixPath, bytes]) -> dict[str, bytes]:
+    sites = {}
+    for path, data in sorted(files.items()):
+        if path.parts[0] not in {"http", "https"} or path.suffix != ".conf":
+            continue
+        if len(path.parts) != 2 or not CONF_NAME.fullmatch(path.name):
+            raise DeployError("invalid_nginx_path", f"Expected a vhost directly under nginx/{path.parts[0]}")
+        sites[f"{path.parts[0]}-{path.name}"] = data
+    return sites
+
+
+def certificate_pending(cert: Certificate, live: Path) -> bool:
+    fullchain = live / cert.name / "fullchain.pem"
+    private_key = live / cert.name / "privkey.pem"
+    if not fullchain.exists():
+        return True
+    domains = run(["openssl", "x509", "-in", str(fullchain), "-noout", "-ext", "subjectAltName"])
+    covered = {domain.lower() for domain in re.findall(r"DNS:([^,\s]+)", domains.stdout.decode())}
+    if covered - cert.domains:
+        raise DeployError(
+            "certificate_shrink_requires_new_name", f"Use a new CERT_NAME to reduce the scope of {cert.name}"
+        )
+    valid = run(["openssl", "x509", "-in", str(fullchain), "-noout", "-checkend", "0"], allowed=(0, 1))
+    return valid.returncode != 0 or covered != cert.domains or not private_key.exists()
+
+
+def test_nginx() -> None:
+    try:
+        run(["nginx", "-t"])
+    except DeployError as error:
+        raise DeployError("nginx_validation_failed", str(error)) from error
+
+
+def reload_nginx() -> None:
+    try:
+        run(["systemctl", "reload", "nginx.service"])
+    except DeployError as error:
+        raise DeployError("nginx_reload_failed", str(error)) from error
+
+
+def challenge_served(domain: str, filename: str, content: bytes) -> bool:
+    connection = http.client.HTTPConnection("127.0.0.1", 80, timeout=3)
+    try:
+        connection.request("GET", f"/.well-known/acme-challenge/{filename}", headers={"Host": domain})
+        result = connection.getresponse()
+        return result.status == 200 and result.read(len(content) + 1) == content
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def challenge_config(domains: set[str], webroot: Path) -> bytes:
+    return (
+        "server {\n"
+        "    listen 80;\n"
+        "    listen [::]:80;\n"
+        f"    server_name {' '.join(sorted(domains))};\n"
+        "    location ^~ /.well-known/acme-challenge/ {\n"
+        f"        root {webroot};\n"
+        "        try_files $uri =404;\n"
+        "    }\n"
+        "    location / { return 404; }\n"
+        "}\n"
+    ).encode()
+
+
+def issue(cert: Certificate, webroot: Path) -> None:
+    args = [
+        "certbot",
+        "certonly",
+        "--webroot",
+        "-w",
+        str(webroot),
+        "--cert-name",
+        cert.name,
+        "--email",
+        cert.email,
+        "--agree-tos",
+        "--non-interactive",
+        "--keep-until-expiring",
+        "--no-directory-hooks",
+    ]
+    for domain in sorted(cert.domains):
+        args.extend(("-d", domain))
+    try:
+        run(args, timeout=240)
+    except DeployError as error:
+        raise DeployError("certificate_issue_failed", str(error)) from error
+
+
+class Sites:
+    def __init__(
+        self,
+        releases: Path = Path("/etc/nginx/quadlet-rollout/releases"),
+        enabled: Path = Path("/etc/nginx/sites-enabled"),
+        webroot: Path = Path("/var/www/certbot"),
+        live: Path = Path("/etc/letsencrypt/live"),
+    ):
+        self.releases = releases
+        self.active = enabled / "quadlet-rollout-managed.conf"
+        self.challenge = enabled / "quadlet-rollout-acme.conf"
+        self.webroot = webroot
+        self.live = live
+
+    def include(self, revision: str | None) -> bytes | None:
+        if revision is None:
+            return None
+        if not SHA.fullmatch(revision):
+            raise DeployError("invalid_release", "Invalid Nginx release name")
+        return f"include {self.releases / revision}/*.conf;\n".encode()
+
+    def write_active(self, content: bytes | None) -> None:
+        if content is None:
+            self.active.unlink(missing_ok=True)
+        else:
+            atomic_write(self.active, content)
+
+    def recover(self, revision: str | None) -> None:
+        active = self.active.read_bytes() if self.active.exists() else None
+        expected = self.include(revision)
+        if active != expected or self.challenge.exists():
+            self.challenge.unlink(missing_ok=True)
+            self.write_active(expected)
+            test_nginx()
+            reload_nginx()
+
+    def prepare(self, revision: str, files: dict[str, bytes]) -> None:
+        directory = self.releases / revision
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            atomic_write(directory / name, data)
+
+    def make_probe(self) -> tuple[Path, bytes]:
+        directory = self.webroot / ".well-known/acme-challenge"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o755)
+        nonce = secrets.token_hex(16)
+        probe = directory / f"quadlet-rollout-{nonce}"
+        value = nonce.encode()
+        atomic_write(probe, value)
+        return probe, value
+
+    def issue_needed(self, bundles: dict[str, Certificate]) -> bool:
+        pending = [cert for cert in bundles.values() if certificate_pending(cert, self.live)]
+        if not pending:
+            return False
+        domains = set().union(*(cert.domains for cert in pending))
+        probe, value = self.make_probe()
+        try:
+            missing = {domain for domain in domains if not challenge_served(domain, probe.name, value)}
+            if missing:
+                atomic_write(self.challenge, challenge_config(missing, self.webroot))
+                test_nginx()
+                reload_nginx()
+                self.verify_acme(missing, probe, value)
+            for cert in pending:
+                issue(cert, self.webroot)
+                if certificate_pending(cert, self.live):
+                    raise DeployError("certificate_not_ready", f"Invalid issued certificate: {cert.name}")
+        finally:
+            probe.unlink(missing_ok=True)
+            if self.challenge.exists():
+                self.challenge.unlink()
+                test_nginx()
+                reload_nginx()
+        return True
+
+    def verify_acme(self, domains: set[str], probe: Path, value: bytes) -> None:
+        missing = sorted(domain for domain in domains if not challenge_served(domain, probe.name, value))
+        if missing:
+            raise DeployError(
+                "http_challenge_unavailable", f"ACME HTTP challenge failed for {', '.join(missing)}"
+            )
+
+    def activate(self, revision: str, previous: str | None, bundles: dict[str, Certificate]) -> None:
+        previous_include = self.include(previous)
+        self.write_active(self.include(revision))
+        try:
+            test_nginx()
+            reload_nginx()
+            if bundles:
+                probe, value = self.make_probe()
+                try:
+                    self.verify_acme(set().union(*(c.domains for c in bundles.values())), probe, value)
+                finally:
+                    probe.unlink(missing_ok=True)
+        except (DeployError, OSError):
+            self.write_active(previous_include)
+            test_nginx()
+            reload_nginx()
+            raise
+
+    def prune(self, current: str, previous: str | None) -> None:
+        for directory in self.releases.iterdir():
+            if directory.name not in {current, previous} and SHA.fullmatch(directory.name):
+                shutil.rmtree(directory)
+
+
+def apply(
+    repo: Repository, revision: str, state: DeployState, state_file: Path, *, sites: Sites | None = None
+) -> bool:
+    sites = sites or Sites()
+    files = repo.tree(revision, "nginx/")
+    previous_files = repo.tree(state.applied_sha, "nginx/") if state.applied_sha else {}
+    sites.recover(state.nginx_release)
+    desired_sites, previous_sites = site_files(files), site_files(previous_files)
+    bundles, previous_bundles = certificate_definitions(files), certificate_definitions(previous_files)
+    if desired_sites == previous_sites and bundles == previous_bundles:
+        return False
+
+    state.phase = "certificates"
+    save(state_file, state)
+    issued = sites.issue_needed(bundles)
+    if desired_sites == previous_sites and not issued:
+        return False
+    sites.prepare(revision, desired_sites)
+    state.phase = "validate"
+    save(state_file, state)
+    previous = state.nginx_release
+    sites.activate(revision, previous, bundles)
+    sites.prune(revision, previous)
+    state.nginx_release = revision
+    return True

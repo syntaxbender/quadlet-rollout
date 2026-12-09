@@ -1,0 +1,9 @@
+FROM docker.io/library/python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY requirements-webhook.txt .
+RUN pip install --no-cache-dir --require-hashes -r requirements-webhook.txt
+COPY src/quadlet_rollout ./quadlet_rollout
+USER 65532:65532
+EXPOSE 8080
+CMD ["uvicorn", "quadlet_rollout.webhook:from_env", "--factory", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-access-log", "--no-proxy-headers"]
