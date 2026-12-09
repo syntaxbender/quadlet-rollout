@@ -1,0 +1,24 @@
+[Unit]
+Description=Quadlet rollout webhook
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=@IMAGE@
+ContainerName=quadlet-rollout-webhook
+User=@UID@:@GID@
+PublishPort=127.0.0.1:18080:8080
+EnvironmentFile=/etc/quadlet-rollout/webhook.env
+Volume=/var/lib/quadlet-rollout/inbox:/data/inbox:Z
+Volume=/var/lib/quadlet-rollout/state:/data/state:ro,Z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+HealthInterval=15s
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for Nginx deployment requests
+
+[Path]
+PathChanged=/var/lib/quadlet-rollout/inbox
+
+[Install]
+WantedBy=multi-user.target

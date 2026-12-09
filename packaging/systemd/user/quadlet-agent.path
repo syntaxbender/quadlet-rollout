@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for Quadlet deployment requests
+
+[Path]
+PathChanged=/var/lib/quadlet-rollout/inbox
+
+[Install]
+WantedBy=default.target
