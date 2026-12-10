@@ -14,6 +14,17 @@ Kurulum `syntaxbender/quadlet-services` reposunu varsayar. Başka bir public HTT
 
 Root'a özel `/etc/quadlet-rollout/webhook.env` dosyasındaki `DEPLOY_SIGNING_KEY` ve `DEPLOY_STATUS_TOKEN` değerlerini konfigürasyon reposunun GitHub Actions secret'larına ayrı ayrı ekle. `DEPLOY_URL` değeri webhook'un HTTPS kök adresidir. Daha sonra konfigürasyon reposundaki rollout workflow'unu `main` dalında çalıştır.
 
+## Kullanıcı ekleme ve çıkarma
+
+Linux hesabını ve rootless Podman önkoşullarını Shman ile hazırla. Rollout'a kayıt için aynı hesabın `quadlet-containers/<user>/` tanımlarını konfigürasyon reposunun `main` dalına ekle ve sunucuda şu komutu çalıştır.
+
+```sh
+sudo quadlet-rollout user add yeni-app
+sudo quadlet-rollout user remove eski-app
+```
+
+`user add` mevcut hesabın linger ayarını ve rollout birimlerini etkinleştirir. Son bildirim varsa deploy servisini başlatır. `user remove` yalnızca rollout birimlerini durdurur ve hesabı pipeline'ın beklediği hedefler arasından çıkarır. Linux hesabının yaşam döngüsünü Shman yönetir. Çıkarılan hesabın durumu `/var/lib/quadlet-rollout/inactive/quadlet/` altında arşivlenir. Aynı hesap aynı UID ile yeniden eklenirse durum geri yüklenir. Bu komutlar için domain veya sertifika ayarı gerekmez.
+
 ## Konfigürasyon
 
 | Repo yolu | İşlev |

@@ -5,8 +5,9 @@ import pwd
 from functools import partial
 from pathlib import Path
 
-from . import nginx, quadlet
+from . import nginx, quadlet, users
 from .git import Repository
+from .models import DeployError
 from .state import REQUEST_FILE, STATE_FILE
 from .worker import run_pending
 
@@ -14,10 +15,25 @@ ROOT = Path("/var/lib/quadlet-rollout")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("agent", choices=["quadlet", "nginx"])
+    parser = argparse.ArgumentParser(prog="quadlet-rollout")
+    commands = parser.add_subparsers(dest="agent", required=True)
+    commands.add_parser("quadlet")
+    commands.add_parser("nginx")
+    user_operations = commands.add_parser("user").add_subparsers(dest="action", required=True)
+    for action in ("add", "remove"):
+        user_operations.add_parser(action).add_argument("accounts", nargs="+")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.agent == "user":
+        if os.geteuid() != 0:
+            parser.error("Run rollout user management as root")
+        try:
+            users.configure(ROOT, args.action, args.accounts)
+        except (DeployError, OSError) as error:
+            logging.error("%s", error)
+            return 1
+        return 0
+
     url = os.environ["ROLLOUT_REPO_URL"]
     account = pwd.getpwuid(os.getuid())
     if args.agent == "quadlet":

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+export PYTHONPATH=/usr/local/lib/quadlet-rollout
+export PYTHONDONTWRITEBYTECODE=1
+exec /usr/bin/python3 -P -m quadlet_rollout "$@"

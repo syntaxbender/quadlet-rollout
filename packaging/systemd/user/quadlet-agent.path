@@ -1,5 +1,6 @@
 [Unit]
 Description=Watch for Quadlet deployment requests
+ConditionPathIsDirectory=/var/lib/quadlet-rollout/state/quadlet/%u
 
 [Path]
 PathChanged=/var/lib/quadlet-rollout/inbox

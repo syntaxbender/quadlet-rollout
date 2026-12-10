@@ -1,6 +1,7 @@
 [Unit]
 Description=Deploy this user's Quadlet services
 After=quadlet-agent.path
+ConditionPathIsDirectory=/var/lib/quadlet-rollout/state/quadlet/%u
 
 [Service]
 Type=oneshot

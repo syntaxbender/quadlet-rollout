@@ -56,6 +56,7 @@ install -d -o root -g root -m 0755 "$settings" "$data" "$data/state" "$data/stat
 install -d -o root -g root -m 0700 "$data/repositories"
 install -d -o root -g root -m 0755 "$program"
 install -o root -g root -m 0644 "$project_dir"/src/quadlet_rollout/*.py "$program/"
+install -D -o root -g root -m 0755 "$project_dir/packaging/quadlet-rollout" /usr/local/sbin/quadlet-rollout
 printf 'ROLLOUT_REPO_URL=%s\n' "$repo_url" > "$settings/repository.env"
 chmod 0644 "$settings/repository.env"
 
@@ -74,9 +75,6 @@ chmod 0600 "$settings/webhook.env"
 install -d -m 0755 /etc/systemd/user /etc/containers/systemd
 install -m 0644 "$project_dir"/packaging/systemd/user/* /etc/systemd/user/
 install -m 0644 "$project_dir"/packaging/systemd/system/* /etc/systemd/system/
-for account in "${accounts[@]}"; do
-  install -d -o "$account" -g "$(id -gn "$account")" -m 0755 "$data/state/quadlet/$account"
-done
 
 if [[ "$image" == localhost/quadlet-rollout-webhook:2.0.0 ]]; then
   podman build -f "$project_dir/packaging/Containerfile" -t "$image" "$project_dir"
@@ -124,14 +122,7 @@ activate_ingress
 install -D -m 0755 "$project_dir/packaging/certbot-nginx-reload" /etc/letsencrypt/renewal-hooks/deploy/10-quadlet-rollout-nginx
 
 systemctl daemon-reload
-systemctl restart quadlet-rollout-webhook.service
+/usr/local/sbin/quadlet-rollout user add "${accounts[@]}"
 systemctl enable --now nginx-rollout.path nginx-rollout.service
-for account in "${accounts[@]}"; do
-  uid=$(id -u "$account")
-  loginctl enable-linger "$account"
-  systemctl start "user@$uid.service"
-  userctl=(runuser -u "$account" -- env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" systemctl --user)
-  "${userctl[@]}" daemon-reload
-  "${userctl[@]}" enable --now quadlet-agent.path quadlet-agent.service
-done
+systemctl restart quadlet-rollout-webhook.service
 printf 'Webhook: https://%s\nCredentials: %s/webhook.env\n' "$domain" "$settings"
