@@ -119,25 +119,54 @@ def test_worker_keeps_applied_sha_and_consumes_new_notification(tmp_path):
 
 def test_nginx_restores_active_include_after_reload_failure(tmp_path, monkeypatch):
     enabled = tmp_path / "enabled"
+    stream_enabled = tmp_path / "stream"
     enabled.mkdir()
-    sites = nginx.Sites(releases=tmp_path / "releases", enabled=enabled)
+    stream_enabled.mkdir()
+    sites = nginx.Sites(releases=tmp_path / "releases", enabled=enabled, stream_enabled=stream_enabled)
     previous, target = "a" * 40, "b" * 40
-    sites.prepare(previous, {"http-old.conf": b"old config"})
-    sites.prepare(target, {"http-new.conf": b"new config"})
-    sites.write_active(sites.include(previous))
+    sites.prepare(previous, {"http-old.conf": b"old config", "stream/dns.conf": b"old stream"})
+    sites.prepare(target, {"http-new.conf": b"new config", "stream/dns.conf": b"new stream"})
+    sites.write_active(previous)
     calls = []
 
     def reload():
-        calls.append(sites.active.read_bytes())
-        if calls[-1] == sites.include(target):
+        calls.append((sites.active.read_bytes(), sites.stream_active.read_bytes()))
+        if calls[-1][0] == sites.include(target):
             raise DeployError("fixture_reload_failed", "reload failed")
 
-    monkeypatch.setattr(nginx, "test_nginx", lambda: None)
+    monkeypatch.setattr(nginx, "test_nginx", lambda _stream=None: None)
     monkeypatch.setattr(nginx, "reload_nginx", reload)
     with pytest.raises(DeployError, match="reload failed"):
         sites.activate(target, previous, {})
-    assert calls == [sites.include(target), sites.include(previous)]
-    assert sites.active.read_bytes() == sites.include(previous)
+    assert calls == [
+        (sites.include(target), sites.include(target, stream=True)),
+        (sites.include(previous), sites.include(previous, stream=True)),
+    ]
+
+
+def test_nginx_deploys_and_removes_stream_configs(tmp_path, monkeypatch):
+    enabled = tmp_path / "enabled"
+    stream_enabled = tmp_path / "stream"
+    enabled.mkdir()
+    stream_enabled.mkdir()
+    sites = nginx.Sites(releases=tmp_path / "releases", enabled=enabled, stream_enabled=stream_enabled)
+    first, second = "a" * 40, "b" * 40
+    stream_config = PurePosixPath("stream/dns.conf")
+    revisions = {first: {stream_config: b"server {}"}, second: {}}
+    repo = SimpleNamespace(tree=lambda sha, prefix: revisions[sha])
+    state = DeployState()
+    state_file = tmp_path / "state.json"
+    validated = []
+    monkeypatch.setattr(nginx, "test_nginx", lambda stream=None: validated.append(stream))
+    monkeypatch.setattr(nginx, "reload_nginx", lambda: None)
+
+    assert nginx.apply(repo, first, state, state_file, sites=sites)
+    assert (sites.releases / first / "stream/dns.conf").read_bytes() == b"server {}"
+    assert sites.stream_active.read_bytes() == sites.include(first, stream=True)
+    state.applied_sha = first
+    assert nginx.apply(repo, second, state, state_file, sites=sites)
+    assert not sites.stream_active.exists()
+    assert validated == [sites.stream_active, None]
 
 
 def test_certificate_bundle_is_literal_validated_data():

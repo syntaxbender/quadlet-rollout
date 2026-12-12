@@ -32,9 +32,16 @@ sudo quadlet-rollout user remove eski-app
 | `quadlet-containers/<user>/.config/containers/systemd/*.container` | Kullanıcının Quadlet birimleri |
 | `quadlet-containers/<user>/.config/systemd/user/*.{service,timer}` | Kullanıcının destek birimleri |
 | `nginx/http/*.conf`, `nginx/https/*.conf` | Nginx site tanımları |
+| `nginx/stream/*.conf` | Nginx TCP/UDP yönlendirmeleri |
 | `nginx/cert-bundles/*.env` | `CERT_NAME`, `CERT_EMAIL`, `DOMAINS` alanlarıyla sertifika tanımı |
 
 Uygulama sırları ve veri hacimleri servis hesabında hazırlanır. Agent unit'leri kopyalar, koşulu sağlanmayan isteğe bağlı birimleri atlar ve yönettiği birimler arasında kaldırılanları durdurur. Birimler normal Quadlet/systemd bağımlılıklarıyla çalışır.
+
+Stream dosyaları `server { ... }` gibi iç direktifleri içerir. Hostta stream modülü
+yüklü olmalı ve ana yapılandırmadaki `stream { ... }` bloğu
+`include /etc/nginx/stream-conf.d/*.conf;` satırını içermelidir. Shman'ın
+`--install server --nginx` seçeneği bu yapıyı hazırlar. Rollout HTTP ve stream
+yapılandırmalarını birlikte doğrular ve hata durumunda önceki sürüme döner.
 
 Nginx vhost'ları sertifikayı `/etc/letsencrypt/live/<CERT_NAME>/` yolundan kullanır. İlgili tüm domain'ler `/.well-known/acme-challenge/` için `/var/www/certbot` dizinini sunmalıdır. Aday yapılandırma mevcut vhost'larla birlikte test edilir. Başarısız doğrulama veya reload'da önceki include geri yüklenir. Sertifika kapsamını daraltmak için yeni bir `CERT_NAME` ve yeni vhost referansı birlikte kullanılır. Düzenli yenilemeyi Certbot timer'ı sürdürür.
 

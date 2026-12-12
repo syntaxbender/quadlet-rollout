@@ -22,7 +22,7 @@ jobs:
           PYTHON_IMAGE: python:${{ matrix.python }}-slim
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src "$PYTHON_IMAGE" sh -ec '
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends git nginx
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends git nginx libnginx-mod-stream
             pip install --quiet --require-hashes -r requirements-webhook.txt
             pip install --quiet pytest ruff httpx2
             ruff check --no-cache .

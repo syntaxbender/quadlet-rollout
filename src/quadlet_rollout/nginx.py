@@ -58,11 +58,13 @@ def certificate_definitions(files: dict[PurePosixPath, bytes]) -> dict[str, Cert
 def site_files(files: dict[PurePosixPath, bytes]) -> dict[str, bytes]:
     sites = {}
     for path, data in sorted(files.items()):
-        if path.parts[0] not in {"http", "https"} or path.suffix != ".conf":
+        context = path.parts[0]
+        if context not in {"http", "https", "stream"} or path.suffix != ".conf":
             continue
         if len(path.parts) != 2 or not CONF_NAME.fullmatch(path.name):
-            raise DeployError("invalid_nginx_path", f"Expected a vhost directly under nginx/{path.parts[0]}")
-        sites[f"{path.parts[0]}-{path.name}"] = data
+            raise DeployError("invalid_nginx_path", f"Expected a .conf file directly under nginx/{context}")
+        name = f"stream/{path.name}" if context == "stream" else f"{context}-{path.name}"
+        sites[name] = data
     return sites
 
 
@@ -81,11 +83,17 @@ def certificate_pending(cert: Certificate, live: Path) -> bool:
     return valid.returncode != 0 or covered != cert.domains or not private_key.exists()
 
 
-def test_nginx() -> None:
+def test_nginx(stream_include: Path | None = None) -> None:
     try:
-        run(["nginx", "-t"])
+        result = run(["nginx", "-T" if stream_include else "-t"])
     except DeployError as error:
         raise DeployError("nginx_validation_failed", str(error)) from error
+    include_header = f"# configuration file {stream_include}:".encode()
+    if stream_include and include_header not in result.stdout.splitlines():
+        raise DeployError(
+            "nginx_stream_include_missing",
+            f"Nginx must include {stream_include.parent}/*.conf inside its stream block.",
+        )
 
 
 def reload_nginx() -> None:
@@ -153,40 +161,60 @@ class Sites:
         enabled: Path = Path("/etc/nginx/sites-enabled"),
         webroot: Path = Path("/var/www/certbot"),
         live: Path = Path("/etc/letsencrypt/live"),
+        stream_enabled: Path = Path("/etc/nginx/stream-conf.d"),
     ):
         self.releases = releases
         self.active = enabled / "quadlet-rollout-managed.conf"
+        self.stream_active = stream_enabled / "quadlet-rollout-managed.conf"
         self.challenge = enabled / "quadlet-rollout-acme.conf"
         self.webroot = webroot
         self.live = live
 
-    def include(self, revision: str | None) -> bytes | None:
+    def include(self, revision: str | None, *, stream: bool = False) -> bytes | None:
         if revision is None:
             return None
         if not SHA.fullmatch(revision):
             raise DeployError("invalid_release", "Invalid Nginx release name")
-        return f"include {self.releases / revision}/*.conf;\n".encode()
+        directory = self.releases / revision
+        if stream:
+            directory = directory / "stream"
+            if not directory.is_dir():
+                return None
+        return f"include {directory}/*.conf;\n".encode()
 
-    def write_active(self, content: bytes | None) -> None:
-        if content is None:
-            self.active.unlink(missing_ok=True)
+    def includes(self, revision: str | None) -> dict[Path, bytes | None]:
+        return {self.active: self.include(revision), self.stream_active: self.include(revision, stream=True)}
+
+    def write_active(self, revision: str | None) -> None:
+        for path, content in self.includes(revision).items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, content)
+
+    def validate(self) -> None:
+        if self.stream_active.is_file():
+            test_nginx(self.stream_active)
         else:
-            atomic_write(self.active, content)
+            test_nginx()
 
     def recover(self, revision: str | None) -> None:
-        active = self.active.read_bytes() if self.active.exists() else None
-        expected = self.include(revision)
-        if active != expected or self.challenge.exists():
+        expected = self.includes(revision)
+        if self.challenge.exists() or any(
+            (path.read_bytes() if path.exists() else None) != content for path, content in expected.items()
+        ):
             self.challenge.unlink(missing_ok=True)
-            self.write_active(expected)
-            test_nginx()
+            self.write_active(revision)
+            self.validate()
             reload_nginx()
 
     def prepare(self, revision: str, files: dict[str, bytes]) -> None:
         directory = self.releases / revision
         directory.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
-            atomic_write(directory / name, data)
+            destination = directory / name
+            destination.parent.mkdir(exist_ok=True)
+            atomic_write(destination, data)
 
     def make_probe(self) -> tuple[Path, bytes]:
         directory = self.webroot / ".well-known/acme-challenge"
@@ -230,10 +258,14 @@ class Sites:
             )
 
     def activate(self, revision: str, previous: str | None, bundles: dict[str, Certificate]) -> None:
-        previous_include = self.include(previous)
-        self.write_active(self.include(revision))
+        if self.include(revision, stream=True) and not self.stream_active.parent.is_dir():
+            raise DeployError(
+                "nginx_stream_include_missing",
+                f"Nginx must include {self.stream_active.parent}/*.conf inside its stream block.",
+            )
         try:
-            test_nginx()
+            self.write_active(revision)
+            self.validate()
             reload_nginx()
             if bundles:
                 probe, value = self.make_probe()
@@ -242,8 +274,8 @@ class Sites:
                 finally:
                     probe.unlink(missing_ok=True)
         except (DeployError, OSError):
-            self.write_active(previous_include)
-            test_nginx()
+            self.write_active(previous)
+            self.validate()
             reload_nginx()
             raise
 
@@ -261,6 +293,10 @@ def apply(
     previous_files = repo.tree(state.applied_sha, "nginx/") if state.applied_sha else {}
     sites.recover(state.nginx_release)
     desired_sites, previous_sites = site_files(files), site_files(previous_files)
+    if sites.include(state.nginx_release, stream=True) is None:
+        previous_sites = {
+            name: data for name, data in previous_sites.items() if not name.startswith("stream/")
+        }
     bundles, previous_bundles = certificate_definitions(files), certificate_definitions(previous_files)
     if desired_sites == previous_sites and bundles == previous_bundles:
         return False
