@@ -7,12 +7,49 @@ GitHub Actions, imzalı bir HTTPS isteği ile yeni sürümü bildirir. Tek webho
 Hostta Python 3.11+, Git, Quadlet destekli Podman, systemd, Nginx, OpenSSL ve Certbot gerekir. Nginx ana yapılandırması `/etc/nginx/sites-enabled/*.conf` dosyalarını dahil etmelidir. Kullanıcı hesapları ve rootless Podman için subordinate UID/GID aralıkları sunucuda hazır olmalıdır. Webhook domain'i bu sunucuya yönelmeli ve HTTP-01 doğrulaması için 80 numaralı port ulaşılabilir olmalıdır.
 
 ```sh
-sudo ./install.sh --domain deploy.example.com --email ops@example.com ccrstack acme-dns
+sudo ./install.sh --domain deploy.example.com --email ops@example.com ccrstack
 ```
 
 Kurulum `syntaxbender/quadlet-services` reposunu varsayar. Başka bir public HTTPS reposu için `--repo`, önceden hazırlanmış webhook imajı için `--image` verilebilir. Kurulum Nginx ingress'ini ve webhook sertifikasını hazırlar, webhook'u loopback portunda başlatır, kullanıcılar için linger ve systemd birimlerini etkinleştirir.
 
 Root'a özel `/etc/quadlet-rollout/webhook.env` dosyasındaki `DEPLOY_SIGNING_KEY` ve `DEPLOY_STATUS_TOKEN` değerlerini konfigürasyon reposunun GitHub Actions secret'larına ayrı ayrı ekle. `DEPLOY_URL` değeri webhook'un HTTPS kök adresidir. Daha sonra konfigürasyon reposundaki rollout workflow'unu `main` dalında çalıştır.
+
+## İsteğe bağlı ACME-DNS sunucusu
+
+Webhook ilk sertifikasını HTTP-01 ile alır. ACME-DNS kullanacaksan yukarıdaki
+kurulum komutunun yerine aşağıdaki komutu çalıştır. Önceden hazırlanmış
+`acme-dns` hesabı, Nginx stream modülü, `iproute2` ve dışarıdan erişilebilen
+TCP ve UDP 53 gerekir. Örnekteki adresi `ip -4 address` çıktısındaki DNS
+trafiğini karşılayan adresle değiştir. NAT arkasında bu adres özel IP olabilir.
+
+```sh
+sudo ./install.sh --domain deploy.example.com --email ops@example.com \
+  --acme-dns-domain example.com --acme-dns-listen-ip 192.0.2.10 acme-dns
+```
+
+Rollout sunucuya özgü dört değeri `/etc/quadlet-rollout/acme-dns.env` dosyasına
+yazar. Bu dosyayı root yönetir ve tüm kullanıcılar okuyabilir. Gizli bilgi
+ekleme. `--acme-dns-zone`, `--acme-dns-nsname` ve `--acme-dns-nsadmin` ile
+`auth.example.com`, `ns-acme.example.com` ve `postmaster.example.com` varsayılanlarını
+değiştirebilirsin. Kurulumu DNS parametreleri olmadan tekrarlamak ayarları korur.
+
+İlk dağıtım için GitHub Actions secret'larını tanımlayıp `quadlet-services`
+deposunda `rollout-notify` iş akışını çalıştır. Ayarlar değiştiğinde de iş
+akışını yeniden çalıştır. Yeni commit gerekmez.
+
+* `acme-dns` kullanıcısının agent'ı GHCR imajını Quadlet ile başlatır.
+  Veritabanı `~acme-dns/containers/acme-dns/data/` altında kalır. Yerel
+  kayıt API'sine `http://127.0.0.1:18081` üzerinden erişilir.
+* Nginx agent'ı `nginx/stream/acme-dns.conf.tmpl` şablonuna IPv4 adresini
+  yerleştirir ve `/etc/nginx/stream-conf.d/quadlet-rollout-acme-dns.conf`
+  dosyasını uygular. TCP ve UDP 53 trafiğini `127.0.0.1:1053` adresine aktarır.
+  Dinleyiciler açılamazsa önceki yapılandırmayı geri yükler. Başka bir sitenin
+  sertifikası alınamazsa dağıtım hata bildirir ve çalışan DNS yönlendirmesi korunur.
+
+DNS sağlayıcında `ns-acme.example.com` için sunucunun genel IPv4 adresine A,
+`auth.example.com` için `ns-acme.example.com` hedefine NS kaydı ekle. Posta
+sertifikasında DNS-01 kullanacaksan çalışan API'ye `acme-dns-client` ile
+kaydol ve istemcinin verdiği CNAME kaydını ekle.
 
 ## Kullanıcı ekleme ve çıkarma
 

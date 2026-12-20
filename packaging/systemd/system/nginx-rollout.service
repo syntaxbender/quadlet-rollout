@@ -8,6 +8,7 @@ Type=oneshot
 Environment=PYTHONPATH=/usr/local/lib/quadlet-rollout
 Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=/etc/quadlet-rollout/repository.env
+EnvironmentFile=-/etc/quadlet-rollout/acme-dns.env
 ExecStart=/usr/bin/python3 -P -m quadlet_rollout nginx
 TimeoutStartSec=15min
 

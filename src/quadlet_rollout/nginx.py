@@ -1,8 +1,11 @@
 import http.client
+import os
 import re
 import secrets
 import shutil
+import time
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from pathlib import Path, PurePosixPath
 
 from .commands import run
@@ -101,6 +104,59 @@ def reload_nginx() -> None:
         run(["systemctl", "reload", "nginx.service"])
     except DeployError as error:
         raise DeployError("nginx_reload_failed", str(error)) from error
+
+
+def dns_listening(address: str) -> bool:
+    sockets = run(["ss", "-H", "-lnutp", "sport = :53"], timeout=5).stdout.decode()
+    protocols = set()
+    for line in sockets.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[4] == f"{address}:53" and '"nginx"' in line:
+            protocols.add(fields[0])
+    return {"tcp", "udp"} <= protocols
+
+
+def deploy_dns(directory: Path, files: dict[PurePosixPath, bytes], address: str | None) -> bool:
+    """Apply the optional DNS listener independently of HTTP certificate issuance."""
+    path = directory / "quadlet-rollout-acme-dns.conf"
+    previous = path.read_bytes() if path.exists() else None
+    desired = None
+    if address:
+        ip = IPv4Address(address)
+        if ip.is_unspecified or ip.is_multicast:
+            raise DeployError("invalid_dns_address", "Specify a single host IPv4 address")
+        if not directory.is_dir():
+            raise DeployError("nginx_stream_include_missing", f"Missing stream directory: {directory}")
+        template = files.get(PurePosixPath("stream/acme-dns.conf.tmpl"))
+        if not template or b"@ACME_DNS_LISTEN_IP@" not in template:
+            raise DeployError("missing_dns_template", "Expected nginx/stream/acme-dns.conf.tmpl")
+        desired = template.replace(b"@ACME_DNS_LISTEN_IP@", str(ip).encode())
+    if previous == desired and (not address or dns_listening(address)):
+        return False
+
+    def activate(content: bytes | None) -> None:
+        if content is None:
+            path.unlink(missing_ok=True)
+            test_nginx()
+        else:
+            atomic_write(path, content)
+            test_nginx(path)
+        reload_nginx()
+
+    try:
+        activate(desired)
+        # A successful reload command only means that the master received the signal.
+        if address:
+            for _ in range(20):
+                if dns_listening(address):
+                    break
+                time.sleep(0.25)
+            else:
+                raise DeployError("dns_bind_failed", f"Nginx did not bind TCP and UDP on {address}:53")
+    except (DeployError, OSError):
+        activate(previous)
+        raise
+    return True
 
 
 def challenge_served(domain: str, filename: str, content: bytes) -> bool:
@@ -292,6 +348,12 @@ def apply(
     files = repo.tree(revision, "nginx/")
     previous_files = repo.tree(state.applied_sha, "nginx/") if state.applied_sha else {}
     sites.recover(state.nginx_release)
+    address = os.getenv("ACME_DNS_LISTEN_IP")
+    if address:
+        state.phase = "dns"
+        save(state_file, state)
+    dns_changed = deploy_dns(sites.stream_active.parent, files, address)
+    state.phase = "plan"
     desired_sites, previous_sites = site_files(files), site_files(previous_files)
     if sites.include(state.nginx_release, stream=True) is None:
         previous_sites = {
@@ -299,13 +361,13 @@ def apply(
         }
     bundles, previous_bundles = certificate_definitions(files), certificate_definitions(previous_files)
     if desired_sites == previous_sites and bundles == previous_bundles:
-        return False
+        return dns_changed
 
     state.phase = "certificates"
     save(state_file, state)
     issued = sites.issue_needed(bundles)
     if desired_sites == previous_sites and not issued:
-        return False
+        return dns_changed
     sites.prepare(revision, desired_sites)
     state.phase = "validate"
     save(state_file, state)

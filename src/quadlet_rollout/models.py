@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 Status = Literal["running", "applied", "unchanged", "failed"]
-Phase = Literal["fetch", "plan", "apply", "certificates", "validate", "reload", "verify"]
+Phase = Literal["fetch", "plan", "apply", "dns", "certificates", "validate", "reload", "verify"]
 
 
 def utc_now() -> str:
